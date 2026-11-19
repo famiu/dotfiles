@@ -1,0 +1,87 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pexpect"]
+# ///
+import os
+import shutil
+import sys
+import time
+
+import pexpect
+
+# Pause before typing each line so the program has printed its prompt by then.
+LINE_DELAY = 0.1
+# After the last line, the program counts as done responding once it has been quiet this long.
+SETTLE_TIMEOUT = 0.3
+
+script_name = os.path.basename(sys.argv[0])
+
+
+def usage() -> str:
+    return f"""Usage:
+  {script_name} INPUT_FILE PROGRAM [ARGS...]
+
+Runs PROGRAM in a pseudo-terminal, types each line of INPUT_FILE into it as if
+typed at the keyboard, then hands PROGRAM over to the keyboard. Unlike
+'PROGRAM < INPUT_FILE', each fed line is echoed after its prompt.
+
+Keys pressed while lines are still being fed are lost.
+
+Examples:
+  {script_name} input.txt ./a.out
+  {script_name} answers.txt python3 quiz.py --hard
+"""
+
+
+def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help"):
+        print(usage(), end="")
+        return 0
+    if len(sys.argv) < 3:
+        print(usage(), end="", file=sys.stderr)
+        return 2
+
+    input_file, program, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+    try:
+        with open(input_file) as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        print(f"Error: cannot read input file: {e}", file=sys.stderr)
+        return 1
+
+    columns, rows = shutil.get_terminal_size()
+    try:
+        child = pexpect.spawn(program, args, dimensions=(rows, columns))
+    except pexpect.ExceptionPexpect as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 127
+
+    # pexpect.spawn() rejects logfile_read as a constructor argument, so it is set as an attribute.
+    child.logfile_read = sys.stdout.buffer
+    for line in lines:
+        time.sleep(LINE_DELAY)
+        child.sendline(line)
+
+    # sendline() doesn't read output, so read it here to get it onto the terminal before handing over.
+    while True:
+        try:
+            child.read_nonblocking(65536, timeout=SETTLE_TIMEOUT)
+        except (pexpect.TIMEOUT, pexpect.EOF):
+            break
+    sys.stdout.flush()
+
+    # interact() writes output to the terminal itself, so logging would print it twice.
+    child.logfile_read = None
+    if child.isalive():
+        child.interact()
+    child.close()
+
+    if child.signalstatus is not None:
+        return 128 + child.signalstatus
+    return child.exitstatus or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
