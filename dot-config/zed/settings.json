@@ -10,7 +10,6 @@
     "cli_default_open_behavior": "existing_window",
     "proxy": "",
     "agent": {
-        "sidebar_side": "right",
         "favorite_models": [],
         "model_parameters": []
     },
@@ -37,10 +36,14 @@
     },
     "edit_predictions": {
         "allow_data_collection": "no",
-        "provider": "copilot"
+        "provider": "copilot",
+        "disabled_globs": ["~/Documents/University/**", "..."]
     },
     "agent_servers": {
         "claude-acp": {
+            "default_config_options": {
+                "model": "sonnet"
+            },
             "type": "registry"
         },
         "codex-acp": {
@@ -69,9 +72,30 @@
     "auto_install_extensions": {
         "nvim-nightfox": true,
         "html": true,
+        "typst": true,
 
         // Custom language servers
         "basedpyright": true
+    },
+    "lsp": {
+        "texlab": {
+            "settings": {
+                "texlab": {
+                    "build": {
+                        "executable": "latexmk",
+                        "args": ["-e", "$pdf_mode = 1 unless $pdf_mode != 0;", "-interaction=nonstopmode", "%f"],
+                        "onSave": true,
+                        "forwardSearchAfter": false
+                    },
+                    "forwardSearch": {}
+                }
+            }
+        },
+        "tinymist": {
+            "settings": {
+                "exportPdf": "onSave"
+            }
+        }
     },
     "theme": {
         "mode": "system",
