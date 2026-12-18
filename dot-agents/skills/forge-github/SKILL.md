@@ -1,217 +1,67 @@
 ---
 name: forge-github
-description: Forge provider for github.com and GitHub Enterprise hosts. Supplies gh-based PR creation, metadata, review, discussion, checks, mergeability, identity resolution, and blocking change detection to generic PR workflows.
+description: Forge provider for github.com and GitHub Enterprise hosts. Use for GitHub operations in create-prs, review-prs and shepherd-prs via native tools or gh.
 slash: false
 ---
 
 # GitHub forge provider
 
-Execute GitHub-specific operations for `create-prs`, `review-prs`, and `shepherd-prs`. Return authoritative state and operation results; the calling workflow owns content, judgment, readiness, lifecycle, and merge decisions.
+Execute GitHub operations for `create-prs`, `review-prs`, and `shepherd-prs`. Return authoritative state and operation results. The calling workflow owns content, judgment, readiness, lifecycle, and merge decisions.
 
-Load the `gh` skill and follow its guidance. Use `gh` for remote operations and `git` for local state; do not use the website when `gh` suffices. The stricter targeting and verification rules below take precedence.
+Use the harness's native GitHub tools or `gh` for remote operations and `git` for local state. Do not use the website when these tools suffice.
 
 ## Resolve the target
 
-Resolve the exact host, owner, repository, PR number, URL, base branch, head repository, head branch, and head SHA. Below, `<repo>` means `<host>/<owner>/<repository>`.
+Resolve the host, owner, repository, URL, default branch, viewer permission, and PR templates. For an existing PR, resolve its number, URL, base branch and SHA, head repository, head branch, and head SHA.
 
-Use `-R <repo>` with every `gh pr` or `gh run` command and `--hostname <host>` with every `gh api` call. Do not rely on current-directory defaults after resolving a target.
+Target the resolved host and repository explicitly on every operation. With `gh`, pass `-R <repo>` to every `pr` and `run` command and `--hostname <host>` to every `api` call. Use `<host>/<owner>/<repository>` for `<repo>`.
 
-Resolve repository metadata and the authenticated login with:
-
-```bash
-gh repo view <repo> \
-  --json nameWithOwner,url,defaultBranchRef,viewerPermission,pullRequestTemplates
-gh api --hostname <host> user --jq .login
-```
-
-Use the raw login for account-aware filtering. Return `@<login>` as the forge identity and `@<login>` or `@<organization>/<team-slug>` as an unescaped maintainer mention. Do not infer identity from the PR author.
+Resolve the authenticated login on that host through the tool performing the operation (`GET /user` for REST). Never infer it from the PR author. Use the raw login for filtering, return `@<login>` as the forge identity, and supply unescaped maintainer mentions as `@<login>` or `@<organization>/<team-slug>`.
 
 ## Read authoritative state
 
-Read the baseline PR state, diff, and divergence:
+Read the PR's title, body, author, state, draft flag, merge and update timestamps, labels, assignees, milestone, projects, maintainer edit permission, review decision and requests, mergeability, merge state, and diff. Use the REST compare result for `<base-sha>...<head-sha>` to determine status, commits ahead and behind, and merge base.
 
-```bash
-gh pr view <pr> -R <repo> \
-  --json number,url,title,body,state,mergedAt,updatedAt,isDraft,baseRefName,baseRefOid,headRefName,headRefOid,headRepository,headRepositoryOwner,author,labels,assignees,milestone,projectItems,maintainerCanModify,reviewDecision,reviewRequests,mergeable,mergeStateStatus,statusCheckRollup
-gh pr diff <pr> -R <repo> --patch
-gh api --hostname <host> \
-  repos/<owner>/<repository>/compare/<base-oid>...<head-oid> \
-  --jq '{status, ahead_by, behind_by, merge_base: .merge_base_commit.sha}'
-```
+Paginate each collection separately. Use REST for PR commits, issue comments, reviews, inline review comments, and the head SHA's check runs and commit statuses. Treat `statusCheckRollup` as a summary. Use REST for discussion bodies, timestamps, review state, and reply linkage.
 
-The compare response is authoritative for divergence between those revisions. `statusCheckRollup` is only a summary. Read complete collection state from the paginated REST endpoints:
-
-```text
-repos/<owner>/<repository>/pulls/<pr>/commits
-repos/<owner>/<repository>/issues/<pr>/comments
-repos/<owner>/<repository>/pulls/<pr>/reviews
-repos/<owner>/<repository>/pulls/<pr>/comments
-repos/<owner>/<repository>/commits/<head-sha>/check-runs
-repos/<owner>/<repository>/commits/<head-sha>/statuses
-```
-
-Issue comments, reviews, and inline review comments are separate data sets. REST is authoritative for their bodies, timestamps, review state, and reply linkage. Use GraphQL for thread IDs and resolution:
-
-```bash
-gh api --hostname <host> graphql --paginate \
-  -F owner=<owner> -F name=<repository> -F number=<pr> \
-  -f query='query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
-    repository(owner: $owner, name: $name) {
-      pullRequest(number: $number) {
-        reviewThreads(first: 100, after: $endCursor) {
-          nodes { id isResolved comments(first: 1) { nodes { id } } }
-          pageInfo { hasNextPage endCursor }
-        }
-      }
-    }
-  }'
-```
-
-Map a REST inline comment to its thread by following `in_reply_to_id` to the root, then matching that comment's `node_id` to a thread's first comment ID.
+Read GraphQL `reviewThreads` for each thread's ID, `isResolved`, and first comment ID. Follow a REST inline comment's `in_reply_to_id` to the root and match its `node_id` to the first comment ID.
 
 ## Create and update PRs
 
-Read `pullRequestTemplates` and supply recent repository conventions to the caller with:
+Return `pullRequestTemplates` and the ten most recent merged PRs' numbers, titles, bodies, labels, review requests, and merge dates to the caller.
 
-```bash
-gh pr list -R <repo> --state merged --limit 10 \
-  --json number,title,body,labels,reviewRequests,mergedAt
-```
+Before creation, query open PRs on the target with `head=<source-owner>:<source-branch>` and the selected base. Verify `head.repo.full_name` and `head.ref` against the selected source before treating a result as a match.
 
-Before creation, query open PRs for the exact source owner, branch, and base:
+For a fork, verify the source owner, repository name, parent, viewer permission, and local remote URL before publishing the branch. Reuse only the selected fork of the target with a remote pointing to it. Otherwise create that fork or correct the remote and verify again. Use `--org` only for a caller-selected organization fork.
 
-```bash
-gh api --hostname <host> --method GET --paginate \
-  repos/<target-owner>/<target-repository>/pulls \
-  -f state=open \
-  -f head='<source-owner>:<source-branch>' \
-  -f base='<base-branch>'
-```
+Specify the target, base, head, title, and body explicitly. Mark the PR as a draft only when requested. Pass multiline Markdown to `gh` through a temporary file.
 
-Treat a result as the existing PR only after verifying `head.repo.full_name` and `head.ref` against the selected source.
+- With `gh pr create`, use `--head <source-branch>` for the same repository or `--head <source-owner>:<source-branch>` for a user fork.
+- For an organization-owned fork, use REST `POST /repos/<target-owner>/<target-repository>/pulls` with `head=<source-owner>:<source-branch>`. The CLI's `--head` cannot select that fork. Include `head_repo=<source-repository>` when the same organization owns both distinct repositories.
 
-When a fork is needed, verify the selected source repository's owner, name, parent, permission, and local remote URL. Reuse it only when its owner and name match the selected source, its parent matches the target, and the remote points to it. Otherwise create the selected fork or correct the remote, then verify again. Use `--org <organization>` only for a caller-selected organization fork. Publish the source branch only after these checks:
-
-```bash
-gh repo view <source-host>/<source-owner>/<source-repository> \
-  --json nameWithOwner,url,parent,viewerPermission
-git remote get-url <fork-remote>
-gh repo fork <repo> --remote --remote-name <fork-remote>
-git push -u <fork-remote> <source-branch>
-```
-
-Write multiline Markdown to a temporary file. For a same-repository branch, use `--head <source-branch>`; for a user fork, use `--head <source-owner>:<source-branch>`:
-
-```bash
-gh pr create -R <repo> \
-  --base <base-branch> \
-  --head <source> \
-  --title '<title>' \
-  --body-file <body-file>
-```
-
-Add `--draft` only when requested. Because `gh pr create --head` cannot select an organization-owned head repository, use REST for that case:
-
-```bash
-gh api --hostname <host> --method POST \
-  repos/<target-owner>/<target-repository>/pulls \
-  -f title='<title>' \
-  -f head='<source-owner>:<source-branch>' \
-  -f base='<base-branch>' \
-  -F body=@<body-file>
-```
-
-Add `-f head_repo='<source-repository>'` when source and target are distinct repositories owned by the same organization. Add `-F draft=true` only for a draft.
-
-Before updating metadata, read its current value. Use `gh pr edit` for title, body, labels, assignees, reviewers, milestone, and project, passing only fields the caller chose to change. Set `maintainer_can_modify` through REST when requested:
-
-```bash
-gh api --hostname <host> --method PATCH \
-  repos/<owner>/<repository>/pulls/<pr> \
-  -F maintainer_can_modify=<true-or-false>
-```
+Read current metadata before editing. Change only the title, body, labels, assignees, reviewers, milestone, or projects selected by the caller. Set `maintainer_can_modify` via REST PATCH when requested.
 
 ## Discussion and review operations
 
-For an inline reply, follow `in_reply_to_id` to the root and use its top-level ID:
+For `gh api` examples of thread lookup, resolution, and review submission, see [Review API examples](references/reviews.md).
 
-```bash
-gh api --hostname <host> \
-  repos/<owner>/<repository>/pulls/<pr>/comments/<root-comment-id>/replies \
-  -F body=@<body-file>
-```
+Reply inline using the root comment's REST ID at `pulls/<pr>/comments/<root-comment-id>/replies`. Use a top-level PR comment for discussion outside inline threads. Resolve threads by GraphQL node ID with `resolveReviewThread` and verify the returned ID and `isResolved`.
 
-For discussion that does not belong to an inline thread, use:
+Submit one review to `pulls/<pr>/reviews` with the pinned head SHA as `commit_id`, the attributed body, and any attributed inline comments. Always supply an `event` to avoid a pending review. Use `COMMENT` unless the caller directs `REQUEST_CHANGES` or `APPROVE`. GitHub forbids approving or requesting changes on the authenticated user's own PR. Use a comment review or top-level comment in that case.
 
-```bash
-gh pr comment <pr> -R <repo> --body-file <body-file>
-```
+Before submission, verify each inline comment's `path`, `line`, and `side` against a fresh diff at the pinned SHA. Use `RIGHT` for added or context lines and `LEFT` for deletions. For multiline findings, add `start_line` and `start_side`, require `start_line < line`, and check both sides against the diff. Put unmappable findings in the review body.
 
-Submit a review as a JSON request containing the pinned head SHA, attributed body, verdict, and any attributed inline comments:
+Read back the submitted review and its comments by review ID. Verify the review's `commit_id`, state, body, and URL and every inline comment's body, target, attribution, ID, and URL.
 
-```json
-{
-  "commit_id": "<head-sha>",
-  "body": "<attributed-review-body>",
-  "event": "COMMENT",
-  "comments": [
-    {
-      "path": "<path>",
-      "line": 42,
-      "side": "RIGHT",
-      "body": "<attributed-inline-body>"
-    }
-  ]
-}
-```
+Request or re-request review from users or teams and mark PRs ready or draft as directed by the caller.
 
-Use `REQUEST_CHANGES` or `APPROVE` only when directed by the caller. Before submission, verify each `path`, `line`, and `side` against a freshly fetched diff at the pinned SHA. Use `RIGHT` for added or context lines and `LEFT` for deleted lines. For multiline findings, add `start_line` and `start_side`, require `start_line < line`, and keep both sides consistent with the diff. Put findings that cannot map to current diff lines in the review body. Always provide an event so the review is submitted rather than left pending.
-
-```bash
-gh api --hostname <host> --method POST \
-  repos/<owner>/<repository>/pulls/<pr>/reviews \
-  --input <review-request.json>
-```
-
-GitHub forbids approving or requesting changes on the authenticated user's PR. Use a comment review or top-level comment instead.
-
-Read a submitted review and its comments back from:
-
-```text
-repos/<owner>/<repository>/pulls/<pr>/reviews/<review-id>
-repos/<owner>/<repository>/pulls/<pr>/reviews/<review-id>/comments
-```
-
-Verify the review's `commit_id`, state, body, and URL and every inline comment's body, target, attribution, ID, and URL.
-
-Request or re-request a reviewer with `gh pr edit <pr> -R <repo> --add-reviewer <login-or-team>`. Change draft state with `gh pr ready <pr> -R <repo>`, adding `--undo` when directed.
-
-Resolve a review thread by node ID:
-
-```bash
-gh api --hostname <host> graphql \
-  -F thread=<thread-id> \
-  -f query='mutation($thread: ID!) {
-    resolveReviewThread(input: {threadId: $thread}) {
-      thread { id isResolved }
-    }
-  }'
-```
-
-Before rerunning a failed workflow, match both `headSha` and workflow or check name, then inspect it:
-
-```bash
-gh run list -R <repo> --commit <head-sha> --limit 100 \
-  --json databaseId,workflowName,displayTitle,status,conclusion,headSha,url
-gh run view <run-id> -R <repo> --log-failed
-gh run rerun <run-id> -R <repo> --failed
-```
+Before rerunning failed jobs, match the run's `headSha` and workflow or check name, then inspect the failed logs. Rerun only failed jobs.
 
 After every write, read back the changed object and return its durable ID or resulting state. For PR creation or update, return the verified URL and changed metadata. If the outcome is uncertain, fetch before retrying.
 
 ## Blocking watcher
 
-Use this watcher only when the environment provides no tool that monitors PRs. Resolve this skill's absolute directory as `<skill-dir>`, then invoke its watcher:
+Use this watcher only when the environment provides no tool that monitors PRs. Resolve this skill's absolute directory as `<skill-dir>`, then invoke its watcher.
 
 ```bash
 <skill-dir>/scripts/watch-pr.sh checkpoint \
@@ -221,7 +71,7 @@ Use this watcher only when the environment provides no tool that monitors PRs. R
   --repo <repo> --pr <number> --checkpoint <watcher-checkpoint> --interval 12
 ```
 
-The watcher checkpoint is a compact GitHub projection, separate from the workflow's activity checkpoint. `watch` requires an existing readable checkpoint; run `checkpoint` before the authoritative refresh.
+The watcher checkpoint is a compact GitHub projection, separate from the workflow's activity checkpoint. `watch` requires an existing readable checkpoint. Run `checkpoint` before the authoritative refresh.
 
 The watcher requires Bash, `gh`, `jq`, and the standard commands it validates at startup, including a `timeout` implementation supporting `--signal` and `--kill-after`.
 
@@ -229,7 +79,7 @@ Run `watch` as one foreground blocking tool call with no tool timeout. Do not de
 
 By default, polls run every 12 seconds, each GraphQL request receives `TERM` after 30 seconds and `KILL` five seconds later, and temporary failures retry with exponential backoff for up to ten minutes. Override these with `--interval`, `SHEPHERD_PR_REQUEST_TIMEOUT`, and `SHEPHERD_PR_MAX_FAILURE_SECONDS`.
 
-The watcher emits one JSON event with reason `changed`, `terminal`, or `attention`. These are wakeup hints, not authoritative state; refresh fully before acting. The bounded detector samples recent reviews, threads, and checks, uses PR `updatedAt` as fallback coverage, and suppresses successful individual check transitions while aggregate checks remain pending. Interrupting the tool call terminates the watcher and its child `gh` process.
+The watcher emits one JSON event with reason `changed`, `terminal`, or `attention`. Treat each event as a wakeup hint and refresh authoritative state before acting. The bounded detector samples recent reviews, threads, and checks, uses PR `updatedAt` as fallback coverage, and suppresses successful individual check transitions while aggregate checks remain pending. Interrupting the tool call terminates the watcher and its child `gh` process.
 
 ## Provider boundary
 
